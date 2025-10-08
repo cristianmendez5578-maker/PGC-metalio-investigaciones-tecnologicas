@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>WebRTC Cliente (HTML) — Con consentimiento</title>
+<style>
+  :root{--bg:#000;--neon:#00ff66}
+  body{margin:0;background:radial-gradient(circle,#001,#000);color:var(--neon);font-family:monospace;display:flex;flex-direction:column;align-items:center;padding:18px}
+  h1{margin:6px 0 12px}
+  .panel{background:rgba(0,0,0,0.5);border:1px solid rgba(0,255,102,0.08);padding:12px;border-radius:10px;width:100%;max-width:980px}
+  .controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  input,button,select{padding:8px;border-radius:6px;border:1px solid rgba(0,255,102,0.08);background:transparent;color:var(--neon)}
+  button{cursor:pointer}
+  .videos{display:flex;gap:12px;margin-top:12px;flex-wrap:wrap;justify-content:center}
+  video{background:#111;border:1px solid rgba(0,255,102,0.06);border-radius:6px}
+  #log{margin-top:10px;white-space:pre-line;font-size:13px;color:#9fe;height:120px;overflow:auto;padding:8px;background:rgba(0,0,0,0.2);border-radius:6px}
+  .hint{font-size:13px;color:rgba(255,255,255,0.45);margin-top:8px}
+</style>
+</head>
+<body>
+  <h1>Video P2P (WebRTC) — con consentimiento</h1>
+  <div class="panel">
+    <div class="controls">
+      <label>Sala / Token: <input id="token" placeholder="ej. sala123" /></label>
+      <button id="join">Unirse</button>
+      <button id="leave">Salir</button>
+      <label>STUN: <input id="stun" value="stun:stun.l.google.com:19302" /></label>
+      <div style="margin-left:auto" class="hint">Abre la misma página en ambos dispositivos y usa el mismo token.</div>
+    </div>
+
+    <div class="videos">
+      <div>
+        <div style="font-size:13px">Tu cámara (local)</div>
+        <video id="localVideo" autoplay muted playsinline width="320" height="240"></video>
+      </div>
+      <div>
+        <div style="font-size:13px">Remoto</div>
+        <video id="remoteVideo" autoplay playsinline width="320" height="240"></video>
+      </div>
+    </div>
+
+    <div id="log">Log:\n</div>
+    <div class="hint">La persona debe aceptar el permiso de cámara/sonido. Usa HTTPS (o localhost) en móviles.</div>
+  </div>
+
+<script>
+/*
+  Cliente WebRTC (single-file)
+  Requiere un servidor de señalización WebSocket (por ejemplo server.js con ws).
+  - Abrir webrtc.html en ambos dispositivos.
+  - Poner el mismo token/sala y pulsar "Unirse".
+  - El intercambio de signaling se hace vía WebSocket y las conexiones son P2P (WebRTC).
+  - Solo funcionará si la otra parte acepta cámara/mic.
+*/
+
+const tokenEl = document.getElementById('token');
+const joinBtn = document.getElementById('join');
+const leaveBtn = document.getElementById('leave');
+const logEl = document.getElementById('log');
+const localVideo = document.getElementById('localVideo');
+const remoteVideo = document.getElementById('remoteVideo');
+const stunInput = document.getElementById('stun');
+
+function log(msg){
+  logEl.textContent += '\\n' + new Date().toLocaleTimeString() + ' — ' + msg;
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+let pc = null;
+let ws = null;
+let localStream = null;
+
+function createPeerConnection(iceServers){
+  pc = new RTCPeerConnection({ iceServers });
+  pc.onicecandidate = e => {
+    if(e.candidate && ws && ws.readyState === WebSocket.OPEN){
+      ws.send(JSON.stringify({ action:'candidate', data:e.candidate }));
+      log('Enviado candidate');
+    }
+  };
+  pc.ontrack = e => {
+    remoteVideo.srcObject = e.streams[0];
+    log('Stream remoto recibido');
+  };
+  pc.onconnectionstatechange = () => {
+    log('Connection state: ' + pc.connectionState);
+  };
+}
+
+async function startLocalMedia(){
+  try{
+    localStream = await navigator.mediaDevices.getUserMedia({ video:true, audio:true });
+    localVideo.srcObject = localStream;
+    log('Cámara local activa');
+  }catch(e){
+    log('Error al obtener cámara: ' + (e.message || e));
+    alert('No se pudo acceder a la cámara/mic. Asegúrate de permitir el acceso.');
+    throw e;
+  }
+}
+
+// Signaling via WebSocket
+function connectSignaling(token){
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const url = proto + location.host;
+  ws = new WebSocket(url);
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ action:'join', token }));
+    log('Conectado al servidor de señalización');
+  };
+  ws.onmessage = async (evt) => {
+    const msg = JSON.parse(evt.data);
+    if(msg.action === 'offer'){
+      log('Oferta recibida');
+      if(!pc) createPeerConnection([{urls:stunInput.value}]);
+      await pc.setRemoteDescription(new RTCSessionDescription(msg.data));
+      // attach local tracks if not already
+      if(!localStream) await startLocalMedia();
+      localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      ws.send(JSON.stringify({ action:'answer', data: pc.localDescription }));
+      log('Respuesta enviada');
+    } else if(msg.action === 'answer'){
+      log('Answer recibida');
+      await pc.setRemoteDescription(new RTCSessionDescription(msg.data));
+    } else if(msg.action === 'candidate'){
+      try{
+        await pc.addIceCandidate(msg.data);
+        log('Candidate agregado');
+      }catch(e){ console.warn(e); }
+    } else if(msg.action === 'peers'){
+      log('Peers en sala: ' + msg.count);
+      // If other peer exists and we're the one starting, create offer
+      if(msg.count > 1 && !pc){
+        createPeerConnection([{urls:stunInput.value}]);
+        await startLocalMedia();
+        localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        ws.send(JSON.stringify({ action:'offer', data: pc.localDescription }));
+        log('Oferta enviada (offer)');
+      }
+    }
+  };
+  ws.onclose = ()=> log('Señalización desconectada');
+  ws.onerror = (e)=> log('Error WS: ' + (e.message || e));
+}
+
+joinBtn.onclick = async () => {
+  const token = tokenEl.value.trim();
+  if(!token){ alert('Introduce un token/sala'); return; }
+  // open ws
+  connectSignaling(token);
+  // prepare pc early but actual offer/answer handled by signaling messages
+  createPeerConnection([{urls:stunInput.value}]);
+  try{
+    await startLocalMedia();
+    // if we have local stream, add tracks now (helps negotiation)
+    if(localStream) localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+    log('Esperando para negociar (usa el mismo token en el otro lado)');
+  }catch(e){
+    // error already handled in startLocalMedia
+  }
+};
+
+leaveBtn.onclick = () => {
+  if(ws) ws.close();
+  ws = null;
+  if(pc){ pc.close(); pc = null; }
+  if(localStream){ localStream.getTracks().forEach(t => t.stop()); localStream = null; localVideo.srcObject = null; }
+  remoteVideo.srcObject = null;
+  log('Has salido de la sala; cámaras detenidas');
+};
+</script>
+</body>
+</html>
